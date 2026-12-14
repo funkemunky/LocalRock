@@ -1,0 +1,321 @@
+name: Build iOS & Deploy to AltStore
+
+# Builds an unsigned Release IPA of LocalRock on macOS and publishes it to
+# https://altstore.funkemunky.cc/ via funkemunkycc-deployments (ArgoCD).
+#
+# Required repository secrets:
+#   - TS_AUTHKEY:     Reusable ephemeral Headscale pre-auth key from https://scale.hessnat.com
+#                     (connects runner to your tailnet to reach gitea.funkemunky.cc at 100.64.0.2)
+#   - GITEA_USERNAME: Gitea username with push access to FunkemunkyCC/funkemunkycc-deployments
+#                     and container registry push access to gitea.funkemunky.cc/funkemunkycc/altstore
+#   - GITEA_TOKEN:    Gitea personal access token with repo + package write scopes
+
+on:
+  push:
+    branches:
+      - funkemunky
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: 'Optional CFBundleVersion override (defaults to live AltStore build + 1)'
+        required: false
+        type: string
+      release_notes:
+        description: 'Optional AltStore release notes (defaults to latest commit subject)'
+        required: false
+        type: string
+
+concurrency:
+  group: ios-altstore-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-ios:
+    name: Build iOS IPA
+    runs-on: macos-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      ipa_name: ${{ steps.meta.outputs.ipa_name }}
+      release_notes: ${{ steps.meta.outputs.release_notes }}
+
+    steps:
+      - name: Checkout LocalRock
+        uses: actions/checkout@v4
+        with:
+          path: LocalRock
+
+      - name: Checkout CocoaMQTT dependency
+        # iosApp.xcodeproj references ../../CocoaMQTT-master relative to LocalRock/iosApp
+        uses: actions/checkout@v4
+        with:
+          repository: emqx/CocoaMQTT
+          ref: master
+          path: CocoaMQTT-master
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Resolve version and build number
+        id: meta
+        env:
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.request
+
+          with open("LocalRock/iosApp/Configuration/Config.xcconfig", "r", encoding="utf-8") as f:
+              cfg = f.read()
+
+          version_m = re.search(r"^MARKETING_VERSION\s*=\s*(.+)$", cfg, re.M)
+          build_m = re.search(r"^CURRENT_PROJECT_VERSION\s*=\s*(\d+)$", cfg, re.M)
+          if not version_m or not build_m:
+              raise SystemExit("Failed to parse MARKETING_VERSION / CURRENT_PROJECT_VERSION from Config.xcconfig")
+
+          version = version_m.group(1).strip()
+          xcconfig_build = int(build_m.group(1).strip())
+
+          override_build = os.environ.get("INPUT_BUILD_NUMBER", "").strip()
+          if override_build:
+              build_number = int(override_build)
+          else:
+              live_build = 0
+              try:
+                  req = urllib.request.Request(
+                      "https://altstore.funkemunky.cc/source.json",
+                      headers={"User-Agent": "LocalRock-CI"},
+                  )
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      source = json.loads(resp.read().decode("utf-8"))
+                  for app in source.get("apps", []):
+                      if app.get("bundleIdentifier") == "com.kodraliu.localrock":
+                          for v in app.get("versions", []):
+                              try:
+                                  live_build = max(live_build, int(v.get("buildVersion", 0)))
+                              except ValueError:
+                                  pass
+              except Exception as exc:
+                  print(f"Warning: could not fetch live source.json ({exc}); falling back to Config.xcconfig")
+              build_number = max(live_build + 1, xcconfig_build)
+
+          notes = os.environ.get("INPUT_RELEASE_NOTES", "").strip()
+          if not notes:
+              commit_msg = subprocess.check_output(
+                  ["git", "-C", "LocalRock", "log", "-1", "--pretty=%s"],
+                  text=True,
+              ).strip()
+              short_sha = subprocess.check_output(
+                  ["git", "-C", "LocalRock", "rev-parse", "--short", "HEAD"],
+                  text=True,
+              ).strip()
+              notes = f"{commit_msg} ({short_sha})"
+
+          ipa_name = f"LocalRock-{version}-b{build_number}.ipa"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"build_number={build_number}\n")
+              out.write(f"ipa_name={ipa_name}\n")
+              out.write(f"release_notes={notes}\n")
+
+          print(f"Resolved LocalRock {version} build {build_number} -> {ipa_name}")
+          print(f"Release notes: {notes}")
+          PY
+
+      - name: Build unsigned Release iOS app
+        working-directory: LocalRock/iosApp
+        run: |
+          xcodebuild \
+            -project iosApp.xcodeproj \
+            -scheme iosApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          APP_PATH="${RUNNER_TEMP}/DerivedData/Build/Products/Release-iphoneos/LocalRock.app"
+          test -d "$APP_PATH"
+          plutil -p "$APP_PATH/Info.plist" | grep -E "CFBundleIdentifier|CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion"
+
+          STAGE_DIR="${RUNNER_TEMP}/ipa_stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/Payload"
+          cp -R "$APP_PATH" "$STAGE_DIR/Payload/LocalRock.app"
+
+          mkdir -p "${RUNNER_TEMP}/dist"
+          (cd "$STAGE_DIR" && zip -qr "${RUNNER_TEMP}/dist/${{ steps.meta.outputs.ipa_name }}" Payload)
+          ls -lh "${RUNNER_TEMP}/dist/${{ steps.meta.outputs.ipa_name }}"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: localrock-ipa
+          path: ${{ runner.temp }}/dist/${{ steps.meta.outputs.ipa_name }}
+          retention-days: 14
+
+  deploy-altstore:
+    name: Deploy to altstore.funkemunky.cc
+    needs: build-ios
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Connect to Headscale (scale.hessnat.com)
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+          args: --login-server=https://scale.hessnat.com --accept-dns=true
+
+      - name: Route gitea.funkemunky.cc directly over Tailscale
+        run: |
+          echo "100.64.0.2 gitea.funkemunky.cc" | sudo tee -a /etc/hosts
+          curl -sS -o /dev/null -w "Gitea /v2/ HTTP %{http_code}\n" https://gitea.funkemunky.cc/v2/
+
+      - name: Download IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: localrock-ipa
+          path: ${{ runner.temp }}/dist
+
+      - name: Clone funkemunkycc-deployments
+        env:
+          GITEA_USERNAME: ${{ secrets.GITEA_USERNAME }}
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          if [ -z "$GITEA_USERNAME" ] || [ -z "$GITEA_TOKEN" ]; then
+            echo "Missing GITEA_USERNAME or GITEA_TOKEN repository secret" >&2
+            exit 1
+          fi
+          git clone \
+            --branch kubernetes \
+            --single-branch \
+            "https://${GITEA_USERNAME}:${GITEA_TOKEN}@gitea.funkemunky.cc/FunkemunkyCC/funkemunkycc-deployments.git" \
+            deployments
+
+      - name: Update AltStore IPA, source.json, index.html, and deployment tag
+        id: update
+        working-directory: deployments
+        env:
+          IPA_SRC: ${{ runner.temp }}/dist/${{ needs.build-ios.outputs.ipa_name }}
+          IPA_NAME: ${{ needs.build-ios.outputs.ipa_name }}
+          VERSION: ${{ needs.build-ios.outputs.version }}
+          BUILD_NUMBER: ${{ needs.build-ios.outputs.build_number }}
+          RELEASE_NOTES: ${{ needs.build-ios.outputs.release_notes }}
+        run: |
+          rm -f altstore/ipas/LocalRock-*.ipa
+          cp "$IPA_SRC" "altstore/ipas/${IPA_NAME}"
+
+          ./scripts/update-altstore-ipa.sh "altstore/ipas/${IPA_NAME}" "$RELEASE_NOTES"
+
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          version = os.environ["VERSION"]
+          build_number = os.environ["BUILD_NUMBER"]
+          ipa_name = os.environ["IPA_NAME"]
+
+          # Keep only the latest LocalRock entry so source.json never points to deleted IPAs
+          source_path = "altstore/source.json"
+          with open(source_path, "r", encoding="utf-8") as f:
+              source = json.load(f)
+          for app in source.get("apps", []):
+              if app.get("bundleIdentifier") == "com.kodraliu.localrock":
+                  app["versions"] = app["versions"][:1]
+          with open(source_path, "w", encoding="utf-8") as f:
+              json.dump(source, f, indent=2)
+              f.write("\n")
+
+          # Update index.html version label and download link
+          index_path = "altstore/index.html"
+          with open(index_path, "r", encoding="utf-8") as f:
+              html = f.read()
+          html, n1 = re.subn(
+              r"<h2>LocalRock \(v[^)]+\)</h2>",
+              f"<h2>LocalRock (v{version} build {build_number})</h2>",
+              html,
+          )
+          html, n2 = re.subn(
+              r'href="/ipas/LocalRock-[^"]+\.ipa"',
+              f'href="/ipas/{ipa_name}"',
+              html,
+          )
+          if n1 != 1 or n2 != 1:
+              raise SystemExit(f"Expected 1 replacement each in index.html, got n1={n1}, n2={n2}")
+          with open(index_path, "w", encoding="utf-8") as f:
+              f.write(html)
+
+          # Bump altstore container image patch version in k8s/altstore/deployment.yaml
+          deploy_path = "k8s/altstore/deployment.yaml"
+          with open(deploy_path, "r", encoding="utf-8") as f:
+              deploy = f.read()
+          m = re.search(r"image:\s*gitea\.funkemunky\.cc/funkemunkycc/altstore:v(\d+)\.(\d+)\.(\d+)", deploy)
+          if not m:
+              raise SystemExit("Could not find altstore image tag in k8s/altstore/deployment.yaml")
+          major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+          new_tag = f"v{major}.{minor}.{patch + 1}"
+          deploy = deploy[:m.start()] + f"image: gitea.funkemunky.cc/funkemunkycc/altstore:{new_tag}" + deploy[m.end():]
+          with open(deploy_path, "w", encoding="utf-8") as f:
+              f.write(deploy)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"image_tag={new_tag}\n")
+
+          print(f"Updated deployment image tag to {new_tag}")
+          PY
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: network=host
+
+      - name: Log in to Gitea Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: gitea.funkemunky.cc
+          username: ${{ secrets.GITEA_USERNAME }}
+          password: ${{ secrets.GITEA_TOKEN }}
+
+      - name: Build and push multi-arch AltStore image
+        uses: docker/build-push-action@v6
+        with:
+          context: deployments
+          file: deployments/Dockerfile.altstore
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: gitea.funkemunky.cc/funkemunkycc/altstore:${{ steps.update.outputs.image_tag }}
+
+      - name: Commit and push deployment update
+        working-directory: deployments
+        run: |
+          git config user.name "GitHub Actions"
+          git config user.email "actions@funkemunky.cc"
+          git add altstore/index.html altstore/source.json altstore/ipas/ k8s/altstore/deployment.yaml
+          git commit -m "altstore: publish LocalRock ${{ needs.build-ios.outputs.version }} build ${{ needs.build-ios.outputs.build_number }} (${{ steps.update.outputs.image_tag }})"
+          git push origin kubernetes
+
+      - name: Disconnect from Headscale
+        if: always()
+        run: sudo tailscale logout || true
