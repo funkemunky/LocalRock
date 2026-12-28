@@ -38,13 +38,17 @@ fun isCustomizeModeSet(fanPower: Int?, waterBoxMode: Int?, mopMode: Int?): Boole
     fanPower == VacuumFanPower.CUSTOM || waterBoxMode == WaterBoxMode.CUSTOM || mopMode == MopRoute.CUSTOM
 
 /** What a room without stored settings starts from: the values the official app left Customize with. */
-fun defaultRoomCleanMode(segment: Int): RoomCleanMode =
-    RoomCleanMode(segment, VacuumFanPower.BALANCED, WaterBoxMode.LOW, MopRoute.STANDARD)
+fun defaultRoomCleanMode(segment: Int, defaultWaterBoxMode: Int = WaterBoxMode.LOW): RoomCleanMode =
+    RoomCleanMode(segment, VacuumFanPower.BALANCED, defaultWaterBoxMode, MopRoute.STANDARD)
 
 /** One entry per room in [segments], the stored one where the robot has it. */
-fun roomCleanModesFor(segments: List<Int>, stored: List<RoomCleanMode>): List<RoomCleanMode> {
+fun roomCleanModesFor(
+    segments: List<Int>,
+    stored: List<RoomCleanMode>,
+    defaultWaterBoxMode: Int = WaterBoxMode.LOW,
+): List<RoomCleanMode> {
     val bySegment = stored.associateBy { it.segment }
-    return segments.map { bySegment[it] ?: defaultRoomCleanMode(it) }
+    return segments.map { bySegment[it] ?: defaultRoomCleanMode(it, defaultWaterBoxMode) }
 }
 
 /** `[{"fan_power", "mop_mode", "segment", "water_box_mode", ...}, ...]`, keys in the captured order. */

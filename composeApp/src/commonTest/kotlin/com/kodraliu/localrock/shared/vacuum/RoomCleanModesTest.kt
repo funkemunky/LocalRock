@@ -71,6 +71,18 @@ class RoomCleanModesTest {
     }
 
     @Test
+    fun water_slide_default_is_applied_only_for_unstored_rooms() {
+        val modes = roomCleanModesFor(listOf(16, 22), captured, defaultWaterBoxMode = WaterBoxMode.SLIDE_MEDIUM)
+        assertEquals(
+            listOf(
+                RoomCleanMode(16, VacuumFanPower.BALANCED, WaterBoxMode.SLIDE_MEDIUM, MopRoute.STANDARD),
+                captured[0],
+            ),
+            modes,
+        )
+    }
+
+    @Test
     fun stored_check_ignores_order_extra_rows_and_water_slide_codes() {
         assertTrue(roomCleanModesStored(captured, captured.reversed()))
         assertTrue(roomCleanModesStored(captured.take(2), captured))

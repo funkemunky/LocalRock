@@ -512,15 +512,19 @@ class VacuumRepository(
         _roomCleanModes.value = parseCustomizeCleanMode(session.getCustomizeCleanMode().result)
     }
 
+    /** Why per-room settings can't be saved right now, or null when they can. */
+    fun roomModesEditBlockedReason(state: Int? = _status.value.state): String? = when {
+        demo -> "Room settings can't be saved in demo mode"
+        state in ACTIVE_STATES -> "The robot is busy. Dock it or let it finish first."
+        else -> null
+    }
+
     /**
      * Write per-room settings inside an edit session, as the official app does. Captured with the
      * robot idle only, so a busy robot is refused here. Confirmed by reading the settings back.
      */
     suspend fun saveRoomCleanModes(modes: List<RoomCleanMode>): Unit = mapEditMutex.withLock {
-        if (demo) throw MapEditException("Room settings can't be saved in demo mode")
-        if (_status.value.state in ACTIVE_STATES) {
-            throw MapEditException("The robot is busy. Dock it or let it finish first.")
-        }
+        roomModesEditBlockedReason()?.let { throw MapEditException(it) }
         val includeExtended = modes.any { it.hasExtendedFields || it.repeat != 1 || it.seqType != 0 }
         session.inEditSession { session.setCustomizeCleanMode(modes, includeExtended = includeExtended) }
         fetchRoomCleanModes()
