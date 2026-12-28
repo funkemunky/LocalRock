@@ -101,11 +101,12 @@ internal fun roomCleanTabFor(mode: RoomCleanMode): RoomCleanTab = when {
 internal fun roomCleanTabs(
     supportsVacuumThenMop: Boolean,
     currentTab: RoomCleanTab,
+    baselineTab: RoomCleanTab = currentTab,
 ): List<RoomCleanTab> = buildList {
     add(RoomCleanTab.VAC_AND_MOP)
     add(RoomCleanTab.MOP)
     add(RoomCleanTab.VACUUM)
-    if (supportsVacuumThenMop || currentTab == RoomCleanTab.VAC_THEN_MOP) {
+    if (supportsVacuumThenMop || currentTab == RoomCleanTab.VAC_THEN_MOP || baselineTab == RoomCleanTab.VAC_THEN_MOP) {
         add(RoomCleanTab.VAC_THEN_MOP)
     }
 }
@@ -176,8 +177,23 @@ internal fun roomRouteOptions(
     }
 }
 
-internal fun roomPassOptions(currentRepeat: Int): List<Int> =
-    if (currentRepeat >= 3) listOf(1, 2, 3) else listOf(1, 2)
+internal fun roomPassOptions(currentRepeat: Int, baselineRepeat: Int = currentRepeat): List<Int> =
+    if (currentRepeat >= 3 || baselineRepeat >= 3) listOf(1, 2, 3) else listOf(1, 2)
+
+/**
+ * True when [a] and [b] represent the same room cleaning mode, treating discrete water codes
+ * (201/202/203) and their equivalent water-slide codes (225/235/245) as equal.
+ */
+internal fun roomCleanModesEquivalent(a: RoomCleanMode, b: RoomCleanMode): Boolean {
+    val waterA = WaterBoxMode.normalize(a.waterBoxMode) ?: a.waterBoxMode
+    val waterB = WaterBoxMode.normalize(b.waterBoxMode) ?: b.waterBoxMode
+    return a.segment == b.segment &&
+        a.fanPower == b.fanPower &&
+        waterA == waterB &&
+        a.mopMode == b.mopMode &&
+        a.repeat == b.repeat &&
+        a.seqType == b.seqType
+}
 
 /**
  * Merges edits for visible rooms into the full map's room list so hidden rooms retain their stored
@@ -212,6 +228,6 @@ internal fun hasUnsavedRoomModes(
     val storedBySegment = stored.associateBy { it.segment }
     return visibleRooms.any { room ->
         val existing = storedBySegment[room.id] ?: return@any true
-        edits[room.id]?.let { it != existing } == true
+        edits[room.id]?.let { !roomCleanModesEquivalent(it, existing) } == true
     }
 }

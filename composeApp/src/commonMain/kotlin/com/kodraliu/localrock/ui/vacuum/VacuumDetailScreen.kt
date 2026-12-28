@@ -203,6 +203,7 @@ import com.kodraliu.localrock.ui.AppColors
 import com.kodraliu.localrock.ui.adaptive.LocalWindowLayout
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 
 
 private val FAN_OPTIONS = listOf(
@@ -216,14 +217,10 @@ private val FAN_OPTIONS = listOf(
 private val VACUUM_ONLY_FAN_OPTIONS = FAN_OPTIONS + (VacuumFanPower.MAX_PLUS to "MAX+")
 
 /** A room can also go without suction, the official app's mop-only setting. */
-private val ROOM_FAN_OPTIONS = listOf(VacuumFanPower.OFF to "Off") + FAN_OPTIONS
 private val ROOM_VACUUM_ONLY_FAN_OPTIONS = listOf(VacuumFanPower.OFF to "Off") + VACUUM_ONLY_FAN_OPTIONS
 
 internal fun fanOptionsForTab(selectedTab: Int): List<Pair<Int, String>> =
     if (selectedTab == 2) VACUUM_ONLY_FAN_OPTIONS else FAN_OPTIONS
-
-internal fun roomFanOptionsForWater(waterBoxMode: Int): List<Pair<Int, String>> =
-    if (waterBoxMode == WaterBoxMode.OFF) ROOM_VACUUM_ONLY_FAN_OPTIONS else ROOM_FAN_OPTIONS
 
 /**
  * Suction to send when switching to manual tab [mode] (0 Vac & Mop, 1 Mop, 2 Vacuum, 3 Vac → Mop).
@@ -233,16 +230,6 @@ internal fun fanPowerForManualMode(mode: Int, currentFanPower: Int?): Int {
     if (mode == 1) return VacuumFanPower.OFF
     val fan = currentFanPower?.takeUnless { it == VacuumFanPower.OFF } ?: VacuumFanPower.BALANCED
     return if (mode != 2 && fan == VacuumFanPower.MAX_PLUS) VacuumFanPower.MAX else fan
-}
-
-/**
- * Suction to keep when a room's water flow changes to [waterBoxMode]: a room cannot have both
- * suction and water off, and MAX+ is only allowed when water is off.
- */
-internal fun roomFanPowerForWater(currentFanPower: Int, waterBoxMode: Int): Int = when {
-    waterBoxMode == WaterBoxMode.OFF && currentFanPower == VacuumFanPower.OFF -> VacuumFanPower.BALANCED
-    waterBoxMode != WaterBoxMode.OFF && currentFanPower == VacuumFanPower.MAX_PLUS -> VacuumFanPower.MAX
-    else -> currentFanPower
 }
 
 private val WATER_OPTIONS = listOf(
@@ -301,6 +288,7 @@ fun VacuumDetailScreen(
     }
     val floorMaps by viewModel.repository.floorMaps.collectAsState()
     val currentFloorFlag by viewModel.repository.currentFloorFlag.collectAsState()
+    val floorSwitchLoading by viewModel.repository.floorSwitchLoading.collectAsState()
     val maxFloorMaps by viewModel.repository.maxFloorMaps.collectAsState()
     val unsavedMap by viewModel.repository.unsavedMapPresent.collectAsState()
     val mopMode by viewModel.repository.mopMode.collectAsState()
@@ -361,6 +349,13 @@ fun VacuumDetailScreen(
     val currentRoomName = remember(parsedMap) { parsedMap?.robotMm?.let { parsedMap.roomAtMm(it) }?.name }
     var confirmSkip by remember { mutableStateOf(false) }
 
+    var lastFloorFlag by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(currentFloorFlag) {
+        if (lastFloorFlag != null && lastFloorFlag != currentFloorFlag) {
+            selectedRoomIds = emptyList()
+        }
+        lastFloorFlag = currentFloorFlag
+    }
     LaunchedEffect(parsedMap?.rooms) {
         val rooms = parsedMap?.rooms ?: return@LaunchedEffect
         if (rooms.isNotEmpty() && selectedRoomIds.isNotEmpty()) {
@@ -392,52 +387,83 @@ fun VacuumDetailScreen(
     var roomModesSyncVersion by remember { mutableIntStateOf(0) }
     var loadedForFloor by remember { mutableStateOf<Int?>(null) }
     var lastHandledRefreshTick by remember { mutableIntStateOf(0) }
+    var roomModesLoadSeq by remember { mutableIntStateOf(0) }
+    var roomModesRefreshError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(cleaningModeOpen, currentFloorFlag) {
         if (!cleaningModeOpen) {
+            roomModesLoadSeq++
             roomModesLoaded = null
             roomModesRefreshing = false
+            roomModesRefreshError = null
             loadedForFloor = null
             return@LaunchedEffect
         }
         if (loadedForFloor != currentFloorFlag) {
             roomModesLoaded = null
+            roomModesRefreshError = null
         }
         runCatching { viewModel.repository.refreshStatus() }
+        coroutineContext.ensureActive()
         runCatching { viewModel.repository.fetchMopMode() }
     }
     LaunchedEffect(cleaningModeOpen, perRoomMode, currentFloorFlag, perRoomJobKey, cleanProgress.jobActive, roomModesRefreshTick) {
         if (!cleaningModeOpen || !perRoomMode) {
+            roomModesLoadSeq++
             if (!perRoomMode) {
                 roomModesLoaded = null
                 loadedForFloor = null
+                roomModesRefreshError = null
             }
             roomModesRefreshing = false
             return@LaunchedEffect
         }
+        val seq = ++roomModesLoadSeq
         val manualRefresh = roomModesRefreshTick != lastHandledRefreshTick
-        lastHandledRefreshTick = roomModesRefreshTick
         val needsInitialLoad = roomModesLoaded != true || loadedForFloor != currentFloorFlag
         if (needsInitialLoad) {
             roomModesLoaded = null
+        }
+        if (needsInitialLoad || manualRefresh) {
+            roomModesRefreshError = null
         }
         roomModesRefreshing = true
         try {
             if (!needsInitialLoad || manualRefresh) {
                 runCatching { viewModel.repository.refreshStatus() }
+                coroutineContext.ensureActive()
                 runCatching { viewModel.repository.fetchMopMode() }
+                coroutineContext.ensureActive()
             }
-            val ok = runCatching { viewModel.repository.fetchRoomCleanModes() }.isSuccess
-            if (ok) {
+            val fetchError = try {
+                viewModel.repository.fetchRoomCleanModes()
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                e
+            }
+            coroutineContext.ensureActive()
+            if (seq != roomModesLoadSeq) return@LaunchedEffect
+            if (fetchError == null) {
                 roomModesLoaded = true
                 loadedForFloor = currentFloorFlag
+                roomModesRefreshError = null
                 if (needsInitialLoad || manualRefresh) {
                     roomModesSyncVersion++
                 }
-            } else if (needsInitialLoad) {
-                roomModesLoaded = false
+                if (manualRefresh) lastHandledRefreshTick = roomModesRefreshTick
+            } else {
+                if (needsInitialLoad) {
+                    roomModesLoaded = false
+                } else if (manualRefresh) {
+                    roomModesRefreshError = "Couldn't refresh room settings from the robot."
+                }
+                if (manualRefresh) lastHandledRefreshTick = roomModesRefreshTick
             }
         } finally {
-            roomModesRefreshing = false
+            if (seq == roomModesLoadSeq) {
+                roomModesRefreshing = false
+            }
         }
     }
     LaunchedEffect(panel == DetailPanel.Dock) {
@@ -603,6 +629,7 @@ fun VacuumDetailScreen(
                 var modeError by remember { mutableStateOf<String?>(null) }
                 fun runMode(successMessage: String? = null, action: suspend (VacuumRepository) -> Unit) {
                     modeError = null
+                    roomModesRefreshError = null
                     viewModel.run(successMessage, onError = { modeError = it }, action = action)
                 }
                 CleaningModeSheetContent(
@@ -622,9 +649,17 @@ fun VacuumDetailScreen(
                     roomModesLoaded = roomModesLoaded,
                     roomModesRefreshing = roomModesRefreshing,
                     roomModesSyncVersion = roomModesSyncVersion,
-                    roomModesEditBlockedReason = viewModel.repository.roomModesEditBlockedReason(status.state),
-                    error = modeError,
-                    onRefreshRoomModes = { roomModesRefreshTick++ },
+                    roomModesEditBlockedReason = viewModel.repository.roomModesEditBlockedReason(
+                        state = status.state,
+                        inCleaning = status.inCleaning,
+                        floorSwitchLoading = floorSwitchLoading,
+                    ),
+                    error = modeError ?: roomModesRefreshError,
+                    onRefreshRoomModes = {
+                        modeError = null
+                        roomModesRefreshError = null
+                        roomModesRefreshTick++
+                    },
                     onPlanSelected = { plan ->
                         val (planFan, planWater, planRoute) = when (plan) {
                             CleanPlan.SMART -> Triple(VacuumFanPower.SMART, WaterBoxMode.SMART, MopRoute.SMART)
@@ -709,7 +744,7 @@ fun VacuumDetailScreen(
                 onEnableMapSaving = { viewModel.run("Map saving on") { it.enableMapSaving() } },
                 onLoad = { flag ->
                     panel = null
-                    viewModel.run { it.switchFloor(flag) }
+                    onFloorSwitch(flag)
                 },
                 onRename = { renamingMap = it },
                 onDelete = { deletingMap = it },
@@ -2205,9 +2240,9 @@ private fun RoomCleanModesEditor(
                 val baseline = baselineBySegment[room.id] ?: return@forEachIndexed
                 val mode = edits[room.id] ?: baseline
                 val open = openSegment == room.id
-                val edited = room.id in edits
+                val edited = edits[room.id]?.let { !roomCleanModesEquivalent(it, baseline) } == true
                 val update = { changed: RoomCleanMode ->
-                    edits = if (changed == baseline) edits - room.id else edits + (room.id to changed)
+                    edits = if (roomCleanModesEquivalent(changed, baseline)) edits - room.id else edits + (room.id to changed)
                 }
                 Surface(
                     shape = MaterialTheme.shapes.large,
@@ -2297,13 +2332,15 @@ private fun RoomCleanModesEditor(
                                 modifier = Modifier.padding(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
+                                val cardPillColor = MaterialTheme.colorScheme.surfaceContainerHighest
                                 val currentTab = roomCleanTabFor(mode)
-                                val tabs = roomCleanTabs(supportsVacuumThenMop, currentTab)
+                                val tabs = roomCleanTabs(supportsVacuumThenMop, currentTab, roomCleanTabFor(baseline))
                                 ModeOptionSelector(
-                                    "Cleaning mode",
-                                    tabs.map { it.label },
-                                    tabs.indexOf(currentTab),
-                                    canEdit,
+                                    label = "Cleaning mode",
+                                    options = tabs.map { it.label },
+                                    selectedIndex = tabs.indexOf(currentTab),
+                                    enabled = canEdit,
+                                    unselectedColor = cardPillColor,
                                 ) {
                                     update(applyRoomCleanTab(mode, tabs[it], supportsWaterSlide, supportsCleanEfficiency))
                                 }
@@ -2311,10 +2348,11 @@ private fun RoomCleanModesEditor(
                                 if (currentTab != RoomCleanTab.MOP) {
                                     val fanOptions = fanOptionsForTab(if (currentTab == RoomCleanTab.VACUUM) 2 else 0)
                                     ModeOptionSelector(
-                                        "Suction power",
-                                        fanOptions.map { it.second },
-                                        fanOptions.indexOfFirst { it.first == mode.fanPower },
-                                        canEdit,
+                                        label = "Suction power",
+                                        options = fanOptions.map { it.second },
+                                        selectedIndex = fanOptions.indexOfFirst { it.first == mode.fanPower },
+                                        enabled = canEdit,
+                                        unselectedColor = cardPillColor,
                                     ) {
                                         val fan = fanOptions[it].first
                                         val route = sanitizeRoomRoute(mode.mopMode, fan, mode.waterBoxMode, mode.seqType, supportsCleanEfficiency)
@@ -2333,22 +2371,24 @@ private fun RoomCleanModesEditor(
                                         }
                                     } else {
                                         ModeOptionSelector(
-                                            "Water flow",
-                                            ROOM_ACTIVE_WATER_OPTIONS.map { it.second },
-                                            ROOM_ACTIVE_WATER_OPTIONS.indexOfFirst { it.first == WaterBoxMode.normalize(mode.waterBoxMode) },
-                                            canEdit,
+                                            label = "Water flow",
+                                            options = ROOM_ACTIVE_WATER_OPTIONS.map { it.second },
+                                            selectedIndex = ROOM_ACTIVE_WATER_OPTIONS.indexOfFirst { it.first == WaterBoxMode.normalize(mode.waterBoxMode) },
+                                            enabled = canEdit,
+                                            unselectedColor = cardPillColor,
                                         ) {
                                             update(mode.copy(waterBoxMode = ROOM_ACTIVE_WATER_OPTIONS[it].first))
                                         }
                                     }
                                 }
 
-                                val passOptions = roomPassOptions(mode.repeat)
+                                val passOptions = roomPassOptions(mode.repeat, baseline.repeat)
                                 ModeOptionSelector(
-                                    "Passes",
-                                    passOptions.map { "${it}×" },
-                                    passOptions.indexOf(mode.repeat).coerceAtLeast(0),
-                                    canEdit,
+                                    label = "Passes",
+                                    options = passOptions.map { "${it}×" },
+                                    selectedIndex = passOptions.indexOf(mode.repeat).coerceAtLeast(0),
+                                    enabled = canEdit,
+                                    unselectedColor = cardPillColor,
                                 ) {
                                     update(mode.copy(repeat = passOptions[it]))
                                 }
@@ -2356,10 +2396,11 @@ private fun RoomCleanModesEditor(
                                 if (currentTab != RoomCleanTab.VACUUM) {
                                     val routeOpts = roomRouteOptions(mode, supportsCleanEfficiency)
                                     ModeOptionSelector(
-                                        "Route",
-                                        routeOpts.map { it.second },
-                                        routeOpts.indexOfFirst { it.first == mode.mopMode },
-                                        canEdit,
+                                        label = "Route",
+                                        options = routeOpts.map { it.second },
+                                        selectedIndex = routeOpts.indexOfFirst { it.first == mode.mopMode },
+                                        enabled = canEdit,
+                                        unselectedColor = cardPillColor,
                                     ) {
                                         update(mode.copy(mopMode = routeOpts[it].first))
                                     }
@@ -2412,8 +2453,10 @@ private fun WaterSlideSelector(
                 }
             },
             onValueChangeFinished = {
-                val targetCode = WaterBoxMode.fromSlideLevel(level)
-                if (targetCode != currentCode) onSelected(targetCode)
+                if (!liveUpdate) {
+                    val targetCode = WaterBoxMode.fromSlideLevel(level)
+                    if (targetCode != currentCode) onSelected(targetCode)
+                }
             },
             valueRange = 1f..30f,
             steps = 28,
@@ -2424,14 +2467,22 @@ private fun WaterSlideSelector(
 }
 
 @Composable
-private fun ModeOptionSelector(label: String, options: List<String>, selectedIndex: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
+private fun ModeOptionSelector(
+    label: String,
+    options: List<String>,
+    selectedIndex: Int,
+    enabled: Boolean,
+    unselectedColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    onSelect: (Int) -> Unit,
+) {
     val currentValue = options.getOrElse(selectedIndex) { "" }
     val rows = if (options.size > 5) options.withIndex().chunked(3) else listOf(options.withIndex().toList())
     val gap = if (rows.size == 1 && options.size >= 5) 6.dp else 8.dp
+    val alpha = if (enabled) 1f else 0.5f
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-            Text(currentValue, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+            Text(currentValue, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary.copy(alpha = alpha))
         }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             rows.forEach { row ->
@@ -2439,17 +2490,18 @@ private fun ModeOptionSelector(label: String, options: List<String>, selectedInd
                     row.forEach { (index, option) ->
                         val selected = selectedIndex == index
                         Surface(
-                            onClick = { if (enabled) onSelect(index) },
+                            onClick = { onSelect(index) },
+                            enabled = enabled,
                             modifier = Modifier.weight(1f),
                             shape = CircleShape,
-                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            color = (if (selected) MaterialTheme.colorScheme.primaryContainer else unselectedColor).copy(alpha = alpha),
                         ) {
                             Text(
                                 option,
                                 modifier = Modifier.padding(vertical = 14.dp, horizontal = 2.dp),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = (if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = alpha),
                                 textAlign = TextAlign.Center,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,

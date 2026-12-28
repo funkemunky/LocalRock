@@ -279,4 +279,34 @@ class PerRoomCustomizeTest {
             ),
         )
     }
+
+    @Test
+    fun stored_three_passes_and_vac_then_mop_remain_selectable_after_switching_away() {
+        assertEquals(listOf(1, 2), roomPassOptions(currentRepeat = 1, baselineRepeat = 2))
+        assertEquals(listOf(1, 2, 3), roomPassOptions(currentRepeat = 1, baselineRepeat = 3))
+        assertEquals(listOf(1, 2, 3), roomPassOptions(currentRepeat = 3, baselineRepeat = 1))
+
+        assertEquals(
+            listOf(RoomCleanTab.VAC_AND_MOP, RoomCleanTab.MOP, RoomCleanTab.VACUUM, RoomCleanTab.VAC_THEN_MOP),
+            roomCleanTabs(
+                supportsVacuumThenMop = false,
+                currentTab = RoomCleanTab.VAC_AND_MOP,
+                baselineTab = RoomCleanTab.VAC_THEN_MOP,
+            ),
+        )
+    }
+
+    @Test
+    fun equivalent_water_slide_codes_clear_unsaved_state_against_legacy_stored_codes() {
+        val storedLegacy = listOf(
+            RoomCleanMode(16, VacuumFanPower.BALANCED, WaterBoxMode.LOW, MopRoute.STANDARD),
+        )
+        val slideEquivalent = storedLegacy[0].copy(waterBoxMode = WaterBoxMode.fromSlideLevel(5))
+        val slideDifferent = storedLegacy[0].copy(waterBoxMode = WaterBoxMode.fromSlideLevel(6))
+
+        assertTrue(roomCleanModesEquivalent(slideEquivalent, storedLegacy[0]))
+        assertFalse(roomCleanModesEquivalent(slideDifferent, storedLegacy[0]))
+        assertFalse(hasUnsavedRoomModes(listOf(kitchen), storedLegacy, mapOf(16 to slideEquivalent)))
+        assertTrue(hasUnsavedRoomModes(listOf(kitchen), storedLegacy, mapOf(16 to slideDifferent)))
+    }
 }

@@ -5,6 +5,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** Expected values are from the capture of the official app on an S8 Pro Ultra (2026-10-11). */
@@ -98,5 +100,59 @@ class RoomCleanModesTest {
         val encoded = customizeCleanModeData(listOf(room))
         assertEquals("""[{"fan_power":108,"mop_mode":300,"segment":16,"water_box_mode":200}]""", encoded.toString())
         assertEquals(listOf(room), parseCustomizeCleanMode(encoded))
+    }
+
+    @Test
+    fun room_modes_edit_blocked_reason_blocks_demo_active_mid_job_and_floor_switch() {
+        assertNull(
+            roomModesEditBlockedReason(
+                demo = false,
+                state = VacuumStateCodes.CHARGING,
+                inCleaning = 0,
+                floorSwitchLoading = false,
+            ),
+        )
+        assertNotNull(
+            roomModesEditBlockedReason(
+                demo = true,
+                state = VacuumStateCodes.CHARGING,
+                inCleaning = 0,
+                floorSwitchLoading = false,
+            ),
+        )
+        assertNotNull(
+            roomModesEditBlockedReason(
+                demo = false,
+                state = VacuumStateCodes.SEGMENT_CLEANING,
+                inCleaning = 3,
+                floorSwitchLoading = false,
+            ),
+        )
+        // Mid-job break states (e.g., washing mop or mid-job charging) have inCleaning != 0.
+        assertNotNull(
+            roomModesEditBlockedReason(
+                demo = false,
+                state = VacuumStateCodes.WASHING_MOP,
+                inCleaning = 3,
+                floorSwitchLoading = false,
+            ),
+        )
+        assertNotNull(
+            roomModesEditBlockedReason(
+                demo = false,
+                state = VacuumStateCodes.CHARGING,
+                inCleaning = IN_CLEANING_SEGMENT_ZONE,
+                floorSwitchLoading = false,
+            ),
+        )
+        assertEquals(
+            MAP_LOADING_MESSAGE,
+            roomModesEditBlockedReason(
+                demo = false,
+                state = VacuumStateCodes.CHARGING,
+                inCleaning = 0,
+                floorSwitchLoading = true,
+            ),
+        )
     }
 }

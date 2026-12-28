@@ -513,11 +513,16 @@ class VacuumRepository(
     }
 
     /** Why per-room settings can't be saved right now, or null when they can. */
-    fun roomModesEditBlockedReason(state: Int? = _status.value.state): String? = when {
-        demo -> "Room settings can't be saved in demo mode"
-        state in ACTIVE_STATES -> "The robot is busy. Dock it or let it finish first."
-        else -> null
-    }
+    fun roomModesEditBlockedReason(
+        state: Int? = _status.value.state,
+        inCleaning: Int? = _status.value.inCleaning,
+        floorSwitchLoading: Boolean = _floorSwitchLoading.value,
+    ): String? = roomModesEditBlockedReason(
+        demo = demo,
+        state = state,
+        inCleaning = inCleaning,
+        floorSwitchLoading = floorSwitchLoading,
+    )
 
     /**
      * Write per-room settings inside an edit session, as the official app does. Captured with the
@@ -1590,21 +1595,35 @@ class VacuumRepository(
 
         /** Silence that, together with failing polls, means the link really is gone. */
         const val STALE_LINK_SILENCE_MS = 30_000L
-        val ACTIVE_STATES = setOf(
-            VacuumStateCodes.STARTING,
-            VacuumStateCodes.CLEANING,
-            VacuumStateCodes.RETURNING_HOME,
-            VacuumStateCodes.MANUAL_MODE,
-            VacuumStateCodes.PAUSED,
-            VacuumStateCodes.SPOT_CLEANING,
-            VacuumStateCodes.DOCKING,
-            VacuumStateCodes.GOING_TO_TARGET,
-            VacuumStateCodes.ZONED_CLEANING,
-            VacuumStateCodes.SEGMENT_CLEANING,
-            VacuumStateCodes.MAPPING,
-            VacuumStateCodes.PATROLLING,
-        )
     }
+}
+
+private val ACTIVE_STATES = setOf(
+    VacuumStateCodes.STARTING,
+    VacuumStateCodes.CLEANING,
+    VacuumStateCodes.RETURNING_HOME,
+    VacuumStateCodes.MANUAL_MODE,
+    VacuumStateCodes.PAUSED,
+    VacuumStateCodes.SPOT_CLEANING,
+    VacuumStateCodes.DOCKING,
+    VacuumStateCodes.GOING_TO_TARGET,
+    VacuumStateCodes.ZONED_CLEANING,
+    VacuumStateCodes.SEGMENT_CLEANING,
+    VacuumStateCodes.MAPPING,
+    VacuumStateCodes.PATROLLING,
+)
+
+internal fun roomModesEditBlockedReason(
+    demo: Boolean,
+    state: Int?,
+    inCleaning: Int?,
+    floorSwitchLoading: Boolean,
+): String? = when {
+    demo -> "Room settings can't be saved in demo mode"
+    state in ACTIVE_STATES || (inCleaning ?: 0) != 0 ->
+        "The robot is busy. Dock it or let it finish first."
+    floorSwitchLoading -> MAP_LOADING_MESSAGE
+    else -> null
 }
 
 private fun buildCron(minute: Int, hour: Int, weekdays: Set<Int>): String {

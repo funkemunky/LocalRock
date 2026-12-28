@@ -37,22 +37,6 @@ class CleaningModeOptionsTest {
     }
 
     @Test
-    fun per_room_offers_max_plus_only_when_water_is_off() {
-        assertTrue((VacuumFanPower.MAX_PLUS to "MAX+") in roomFanOptionsForWater(WaterBoxMode.OFF))
-        assertFalse(roomFanOptionsForWater(WaterBoxMode.LOW).any { it.first == VacuumFanPower.MAX_PLUS })
-        assertFalse(roomFanOptionsForWater(WaterBoxMode.MEDIUM).any { it.first == VacuumFanPower.MAX_PLUS })
-        assertFalse(roomFanOptionsForWater(WaterBoxMode.HIGH).any { it.first == VacuumFanPower.MAX_PLUS })
-    }
-
-    @Test
-    fun per_room_fan_power_adjusts_when_water_changes() {
-        assertEquals(VacuumFanPower.MAX, roomFanPowerForWater(VacuumFanPower.MAX_PLUS, WaterBoxMode.LOW))
-        assertEquals(VacuumFanPower.MAX_PLUS, roomFanPowerForWater(VacuumFanPower.MAX_PLUS, WaterBoxMode.OFF))
-        assertEquals(VacuumFanPower.BALANCED, roomFanPowerForWater(VacuumFanPower.OFF, WaterBoxMode.OFF))
-        assertEquals(VacuumFanPower.TURBO, roomFanPowerForWater(VacuumFanPower.TURBO, WaterBoxMode.MEDIUM))
-    }
-
-    @Test
     fun room_mode_summary_formats_max_plus_and_other_modes() {
         assertEquals(
             "Vacuum MAX+",
